@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Karten-Scanner</title>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<style>
+  body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:#14122b;color:#fff;text-align:center}
+  main{max-width:420px;margin:auto;padding:24px 16px}
+  button,input{font:inherit;width:100%;box-sizing:border-box;border-radius:14px;border:0;padding:16px;margin-top:12px}
+  button{background:#1db954;color:#000;font-weight:700}
+  button.alt{background:#35325c;color:#fff}
+  video{width:100%;border-radius:14px;margin-top:12px}
+  code{word-break:break-all;background:#35325c;padding:2px 6px;border-radius:6px;user-select:all}
+  [hidden]{display:none!important}
+  #status{min-height:3em;margin-top:16px}
+</style>
+</head>
+<body>
+<main>
+  <h1>🎵 Karten-Scanner</h1>
+
+  <section id="setup" hidden>
+    <p>Trage diese Adresse in deiner Spotify-App als <b>Redirect URI</b> ein:</p>
+    <p><code id="uri"></code></p>
+    <input id="cid" placeholder="Client ID" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <button id="login">Mit Spotify verbinden</button>
+  </section>
+
+  <section id="game" hidden>
+    <video id="video" playsinline muted hidden></video>
+    <button id="scan">Karte scannen</button>
+    <button id="toggle" class="alt" hidden>Pause</button>
+    <button id="restart" class="alt" hidden>Von vorne</button>
+    <button id="logout" class="alt">Abmelden</button>
+  </section>
+
+  <p id="status" role="status"></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const redirect = location.origin + location.pathname;
+const say = text => { $('status').textContent = text; };
+const store = {
+  get: k => localStorage.getItem('ks_' + k),
+  set: (k, v) => localStorage.setItem('ks_' + k, v),
+  del: k => localStorage.removeItem('ks_' + k)
+};
+let current = null, playing = false, stream = null;
+
+const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const random = () => b64(crypto.getRandomValues(new Uint8Array(48)));
+
+async function login() {
+  const id = $('cid').value.trim();
+  if (!id) return say('Bitte zuerst die Client ID eintragen.');
+  const verifier = random(), state = random();
+  store.set('cid', id); store.set('verifier', verifier); store.set('state', state);
+  const challenge = b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  location.href = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: id, response_type: 'code', redirect_uri: redirect, state,
+    scope: 'user-read-playback-state user-modify-playback-state',
+    code_challenge_method: 'S256', code_challenge: challenge
+  });
+}
+
+async function token(params) {
+  const res = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST', body: new URLSearchParams({ client_id: store.get('cid'), ...params })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    if (data.error === 'invalid_grant') store.del('refresh');
+    throw new Error('Anmeldung fehlgeschlagen. Bitte Seite neu laden und neu verbinden.');
+  }
+  store.set('access', data.access_token);
+  store.set('expires', Date.now() + (data.expires_in - 60) * 1000);
+  if (data.refresh_token) store.set('refresh', data.refresh_token);
+}
+
+async function api(method, path, body) {
+  if (Date.now() > Number(store.get('expires')))
+    await token({ grant_type: 'refresh_token', refresh_token: store.get('refresh') });
+  const res = await fetch('https://api.spotify.com/v1/me/player' + path, {
+    method,
+    headers: { Authorization: 'Bearer ' + store.get('access'), 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  if (res.status === 401) { store.set('expires', 0); throw new Error('Sitzung abgelaufen, bitte nochmal tippen.'); }
+  if (res.status === 403) throw new Error('Spotify verweigert den Zugriff (403). Premium aktiv und Konto in der App freigeschaltet?');
+  if (res.status === 404) throw new Error('Kein Gerät gefunden. Spotify öffnen, kurz etwas abspielen, dann zurückkommen.');
+  if (!res.ok) throw new Error('Spotify-Fehler ' + res.status);
+  // Only the device list is read, so no song data ever reaches the page.
+  return method === 'GET' ? res.json() : null;
+}
+
+async function device() {
+  const { devices } = await api('GET', '/devices');
+  const usable = devices.filter(d => !d.is_restricted);
+  const pick = usable.find(d => d.is_active) || usable.find(d => d.type === 'Smartphone') || usable[0];
+  if (!pick) throw new Error('Kein Gerät gefunden. Spotify öffnen, kurz etwas abspielen, dann zurückkommen.');
+  return pick.id;
+}
+
+async function play(id) {
+  await api('PUT', '/play?device_id=' + encodeURIComponent(await device()),
+    { uris: ['spotify:track:' + id], position_ms: 0 });
+  playing = true;
+  $('toggle').hidden = $('restart').hidden = false;
+  $('toggle').textContent = 'Pause';
+  say('▶️ Song läuft. Viel Spaß beim Raten!');
+}
+
+function stopCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  $('video').hidden = true;
+  $('scan').textContent = 'Karte scannen';
+}
+
+async function scan() {
+  if (stream) return stopCamera();
+  try {
+    if (typeof jsQR !== 'function') throw new Error('QR-Leser nicht geladen. Seite neu laden.');
+    if (playing) { await api('PUT', '/pause').catch(() => {}); playing = false; $('toggle').textContent = 'Weiter'; }
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    const video = $('video');
+    video.srcObject = stream; video.hidden = false;
+    await video.play();
+    $('scan').textContent = 'Abbrechen';
+    say('QR-Code vor die Kamera halten.');
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const mine = stream;
+    const tick = () => {
+      if (stream !== mine) return;
+      if (video.videoWidth) {
+        canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+        ctx.drawImage(video, 0, 0);
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = jsQR(img.data, img.width, img.height);
+        const match = code && code.data.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([A-Za-z0-9]{22})/);
+        if (match) {
+          stopCamera();
+          current = match[1];
+          $('toggle').hidden = $('restart').hidden = false;
+          say('Karte erkannt …');
+          play(current).catch(e => say(e.message + ' Danach „Von vorne“ tippen.'));
+          return;
+        }
+      }
+      requestAnimationFrame(tick);
+    };
+    tick();
+  } catch (e) {
+    stopCamera();
+    say(e.name === 'NotAllowedError' ? 'Bitte den Kamerazugriff in Safari erlauben.' : e.message);
+  }
+}
+
+$('login').onclick = () => login().catch(e => say(e.message));
+$('scan').onclick = scan;
+$('restart').onclick = () => play(current).catch(e => say(e.message));
+$('toggle').onclick = async () => {
+  try {
+    await api('PUT', playing ? '/pause' : '/play');
+    playing = !playing;
+    $('toggle').textContent = playing ? 'Pause' : 'Weiter';
+    say(playing ? '▶️ Song läuft.' : '⏸️ Pausiert.');
+  } catch (e) { say(e.message); }
+};
+$('logout').onclick = () => { ['access', 'refresh', 'expires'].forEach(store.del); location.reload(); };
+
+(async () => {
+  const q = new URLSearchParams(location.search);
+  try {
+    if (q.has('code') || q.has('error')) {
+      history.replaceState(null, '', redirect);
+      if (q.has('error') || q.get('state') !== store.get('state')) throw new Error('Anmeldung abgebrochen.');
+      await token({ grant_type: 'authorization_code', code: q.get('code'), redirect_uri: redirect, code_verifier: store.get('verifier') });
+    }
+  } catch (e) { say(e.message); }
+  const ready = !!store.get('refresh');
+  $('game').hidden = !ready;
+  $('setup').hidden = ready;
+  $('uri').textContent = redirect;
+  $('cid').value = store.get('cid') || '';
+})();
+</script>
+</body>
+</html>
